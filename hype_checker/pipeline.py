@@ -221,7 +221,7 @@ def _entities(source, case_dir, ctx, bundle, video=None):
     bundle["extraction"] = {"status": extraction.status, "attempts": extraction.attempts, "chunks": extraction.chunks,
                             "error": extraction.error, "model": LLM_MODEL}
     origin = "transcript" if text["transcript"] or text.get("screen") else "caption"
-    entities = attach_written_repos(extraction.entities, f"{text['title']}\n{text['caption']}")
+    entities = attach_written_repos(extraction.entities, f"{text['title']}\n{text['caption']}", text.get("screen", ""))
     entities = promote_listed_repos(entities, f"{text['title']}\n{text['caption']}\n{text.get('screen', '')}")
     return [{**entity, "origin": origin} for entity in entities]
 

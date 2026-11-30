@@ -17,6 +17,10 @@ SEGMENT_EQUAL, GITHUB_USER_CONTAINS = 2, 1
 RESOLVED_MIN, CLEAR_MARGIN, AMBIGUOUS_MIN = 3, 2, 2
 ORIGINAL_STAR_FACTOR = 10  # same-name copies: the original is older AND has 10x the stars of every copy
 DOMINANT_FACTOR, DOMINANT_MIN_STARS = 50, 1000  # stars-only tie break: the real repo dwarfs namesakes
+CONFIRM_MIN_STARS = 100  # a name-only match below this may propose, never confirm (live: su-ron/find-skills ★16)
+SUCCESSOR_CORROBORATION, MAX_README_READS = 2, 2
+MARKETPLACE_REPO = "anthropics/claude-plugins-official"
+MARKETPLACE_PATH = f"repos/{MARKETPLACE_REPO}/contents/.claude-plugin/marketplace.json"
 NPM_NAME = re.compile(r"^(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*$")
 MCP_SEARCH = "https://registry.modelcontextprotocol.io/v0/servers?search={}&limit=5"
 NPM_LATEST = "https://registry.npmjs.org/{}/latest"
@@ -81,7 +85,54 @@ def _github_candidates(term, sources):
         candidates.append({"identifier": repo["full_name"], "source": "github", "score": score,
                            "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
                            "description": str(repo.get("description") or "")[:DESCRIPTION_CHARS],
-                           "evidence": [f"github name match {score}"]})
+                           "evidence": [f"github name match {score}"], "archived": bool(repo.get("archived"))})
+    return _follow_successors(candidates, term, sources)
+
+
+HANDOVER = re.compile(r"archiv|no longer maintained|moved|continued|continuing|migrat|deprecated|successor|이전",
+                      re.IGNORECASE)
+README_HEAD_CHARS = 3000
+
+
+def _readme_head(repo, sources):
+    import base64
+    readme = sources.gh_get(f"repos/{repo}/readme")
+    try:
+        return base64.b64decode((readme or {}).get("content") or "").decode("utf-8", "replace")[:README_HEAD_CHARS]
+    except (ValueError, TypeError, AttributeError):
+        return ""
+
+
+def _successor_link(original, term, sources):
+    """The repo an archived original's README hands over to; only one named like the tool."""
+    head = _readme_head(original, sources)
+    if not HANDOVER.search(head):
+        return None
+    for link in _written_links(head):
+        if link.lower() != original.lower() and _name_score(link.split("/")[1], term) > 0:
+            return link
+    return None
+
+
+def _follow_successors(candidates, term, sources):
+    """An archived repo whose README says the project moved lends its name to the new home (live: OpenScreen)."""
+    originals = [c for c in candidates if c["archived"] and _name_score(c["identifier"].split("/")[1], term) == NAME_EQUAL]
+    for original in originals[:MAX_README_READS]:
+        link = _successor_link(original["identifier"], term, sources)
+        repo = sources.gh_get(f"repos/{link}") if link else None
+        if not repo or not repo.get("full_name") or repo.get("archived"):
+            continue
+        note = f"successor of archived {original['identifier']} (★{original['stars']:,}, README handover)"
+        found = next((c for c in candidates if c["identifier"].lower() == repo["full_name"].lower()), None)
+        if found is None:
+            found = {"identifier": repo["full_name"], "source": "github",
+                     "score": _name_score(repo["full_name"].split("/")[1], term),
+                     "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
+                     "description": str(repo.get("description") or "")[:DESCRIPTION_CHARS],
+                     "evidence": [], "archived": False}
+            candidates.append(found)
+        found["score"] += SUCCESSOR_CORROBORATION
+        found["evidence"].append(note)
     return candidates
 
 
@@ -145,11 +196,73 @@ def _mcp_candidates(term, sources):
     return candidates
 
 
+def _marketplace(sources):
+    """The official Claude Code marketplace, read once per run (cached on the sources object)."""
+    import base64
+    import json
+    if not hasattr(sources, "_hc_marketplace"):
+        reply = sources.gh_get(MARKETPLACE_PATH) or {}
+        try:
+            plugins = json.loads(base64.b64decode(reply.get("content") or "")).get("plugins", [])
+        except (ValueError, TypeError, AttributeError):
+            plugins = []
+        sources._hc_marketplace = [p for p in plugins if isinstance(p, dict) and p.get("name")]
+    return sources._hc_marketplace
+
+
+PLUGIN_WORDS = re.compile(r"plugins?|플러그인", re.IGNORECASE)
+
+
+def _spoken_names(entity):
+    """The tool's whole name minus the word 'plugin': 'Claude Figma Connector' must not match 'figma'."""
+    names = [entity.get("name"), entity.get("name_latin"), *(entity.get("spellings") or [])]
+    return {normalize(PLUGIN_WORDS.sub("", n)) for n in names if isinstance(n, str)} - {""}
+
+
+def _marketplace_candidates(entity, sources):
+    """A Claude Code plugin listed in the official marketplace lives where the marketplace says (live: personal
+    repos named frontend-design ★17 and code-simplifier ★30 had been confirmed instead)."""
+    if entity.get("kind") != "plugin":
+        return []
+    spoken = _spoken_names(entity)
+    entry = next((p for p in _marketplace(sources) if normalize(p["name"]) in spoken), None)
+    if entry is None:
+        return []
+    source = entry.get("source")
+    url = source.get("url") if isinstance(source, dict) else None
+    identifier = github_repo_from_url(url) if url else MARKETPLACE_REPO
+    where = url or f"{MARKETPLACE_REPO}/{str(source or '').lstrip('./')}"
+    return [{"identifier": identifier, "source": "github", "score": NAME_EQUAL + REGISTRY_CORROBORATION,
+             "stars": 0, "evidence": [f"marketplace {where} (official Claude Code marketplace)"]}] if identifier else []
+
+
+def _merge(candidates):
+    """A marketplace entry and the same repo found by name keep one entry: the best score, both evidence trails."""
+    merged = {}
+    for candidate in candidates:
+        key = candidate["identifier"].lower()
+        if key not in merged:
+            merged[key] = candidate
+            continue
+        kept = merged[key]
+        best, other = (candidate, kept) if candidate["score"] > kept["score"] else (kept, candidate)
+        best["evidence"] = best["evidence"] + [e for e in other["evidence"] if e not in best["evidence"]]
+        best["stars"] = max(best.get("stars", 0), other.get("stars", 0))
+        best["created_at"] = best.get("created_at") or other.get("created_at") or ""
+        merged[key] = best
+    return list(merged.values())
+
+
 HANGUL = re.compile(r"[가-힣]")
 
 
 def _corroborated(candidate):
-    return any(e.startswith(("npm:", "registry namespace")) for e in candidate["evidence"])
+    return any(e.startswith(("npm:", "registry namespace", "marketplace ", "successor of ")) for e in candidate["evidence"])
+
+
+def _too_small_to_confirm(top):
+    """Only a name matched, and too few people use it to tell the tool from a namesake or copy."""
+    return top.get("source") == "github" and top.get("stars", 0) < CONFIRM_MIN_STARS and not _corroborated(top)
 
 
 def _status(ranked, needs_corroboration=False):
@@ -161,7 +274,7 @@ def _status(ranked, needs_corroboration=False):
         return "ambiguous"
     if top["score"] >= RESOLVED_MIN and (margin >= CLEAR_MARGIN or _original_among_copies(ranked)
                                          or _dominant_by_stars(ranked)):
-        return "resolved"
+        return "ambiguous" if _too_small_to_confirm(top) else "resolved"
     return "ambiguous"
 
 
@@ -231,18 +344,30 @@ def _with_link(entity, link):
     return {**entity, "written_repo": link, "kind": kind}
 
 
-def attach_written_repos(entities, text):
+def _skill_in_collection(entity, link, text):
+    """A skill folder inside a skills collection repo, shown as 'skills/<name>' (live: vercel-labs/skills)."""
+    name = (entity.get("name_latin") or entity.get("name") or "").strip().lower()
+    return (entity.get("kind") == "skill" and "skill" in link.split("/")[1].lower() and bool(name)
+            and re.search(rf"skills/{re.escape(name)}(?![\w-])", text.lower()) is not None)
+
+
+def attach_written_repos(entities, text, screen=""):
     """A github.com link in the post beats any name search: it goes to the tool it names, or to the only tool
-    the post is about when it is the only link. Links a tool already spells out are that tool's."""
+    the post is about when it is the only link. Links a tool already spells out are that tool's.
+    Links read off the video's screen only go to a tool they name; they are never the post's 'only link'."""
     links = _written_links(text)
-    free = [link for link in links if link.lower() not in _spelled_repos(entities)]
+    seen = f"{text}\n{screen}"
+    every = list(dict.fromkeys(links + _written_links(screen)))
+    free = [link for link in every if link.lower() not in _spelled_repos(entities)]
     open_for_link = lambda e: e.get("kind") not in PACKAGE_KINDS and not _spelled_repos([e])
-    named = [next((link for link in free if open_for_link(e) and _names_link(e, link)), None) for e in entities]
+    matches = lambda e, link: _names_link(e, link) or _skill_in_collection(e, link, seen)
+    named = [next((link for link in free if open_for_link(e) and matches(e, link)), None) for e in entities]
     linked = [_with_link(e, link) if link else e for e, link in zip(entities, named)]
     primaries = [e for e in linked if e.get("role") == "primary"]
-    if len(links) == 1 and free and len(primaries) == 1 and not any(named) and open_for_link(primaries[0]) \
-            and primaries[0].get("kind") not in NO_REPO_KINDS:
-        return [_with_link(e, free[0]) if e is primaries[0] else e for e in linked]
+    caption_free = [link for link in links if link.lower() not in _spelled_repos(entities)]
+    if len(links) == 1 and caption_free and len(primaries) == 1 and not any(named) \
+            and open_for_link(primaries[0]) and primaries[0].get("kind") not in NO_REPO_KINDS:
+        return [_with_link(e, caption_free[0]) if e is primaries[0] else e for e in linked]
     return linked
 
 
@@ -317,7 +442,9 @@ def _main_server(ranked, term):
 
 def _resolve_term(term, entity, sources):
     candidates = _mcp_candidates(term, sources) if entity.get("kind") == "mcp" else []
-    candidates += _npm_corroborate(term, _github_candidates(term, sources), sources)
+    found = _npm_corroborate(term, _github_candidates(term, sources), sources)
+    candidates += _merge(_marketplace_candidates(entity, sources) + found) if entity.get("kind") == "plugin" \
+        else found
     for candidate in candidates:
         candidate["evidence"].append(f"term '{term}'")
     ranked = sorted(candidates, key=lambda c: (c["score"], c["stars"]), reverse=True)
