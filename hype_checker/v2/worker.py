@@ -160,7 +160,7 @@ def _acknowledge(share, send, now_s):
         return False
 
 
-REPLY_VERSION = "4.7"   # bump when the reply text or what feeds it changes, so old saved replies are not reused
+REPLY_VERSION = "4.8"   # bump when the reply text or what feeds it changes, so old saved replies are not reused
 RULES = f"{grade.RULES_VERSION}.{score.SCORE_VERSION}.{claims.CLAIMS_PROMPT_SHA[:8]}.{REPLY_VERSION}"
 CACHED_NOTE = "같은 게시물을 {}에 확인한 결과를 다시 보내 드려요. 스타 수 등은 그때 기준이에요."
 

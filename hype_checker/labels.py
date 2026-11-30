@@ -12,6 +12,7 @@ STATUS = {
     "ambiguous": "🔀 후보가 여러 개라 아직 못 정함",
     "unresolved": "❓ 공개 위치를 못 찾음",
     "no_repo_expected": "🏷️ 상용 제품이라 공개 코드를 찾지 않음",
+    "official_bundle": "🏷️ Claude Code 공식 마켓플레이스에 등재된 플러그인(등재 위치로 확인)",
     "skipped_mentioned": "· 함께 언급만 됨",
 }
 LEGEND = "기호: 🔗 위치 찾음 · 🔀 후보 여럿 · ❓ 못 찾음 · 🏷️ 상용 제품 · ⚠️ 눈여겨볼 사실 · · 중립 사실"

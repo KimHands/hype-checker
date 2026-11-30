@@ -95,6 +95,10 @@ def _no_measurement(entity):
         return "· 원격 MCP 주소라 코드 측정 대상이 아님 — 공식 여부는 판정 때 1차 출처로 확인"
     if status_of(entity) == "no_repo_expected":
         return "· 상용 제품이라 코드 측정 대상이 아님"
+    if status_of(entity) == "official_bundle":
+        resolution = entity.get("resolution") or {}
+        author = f", 작성자 {inline(resolution['official_author'])}" if resolution.get("official_author") else ""
+        return f"· 공식 마켓플레이스 등재 `{inline(resolution.get('official_listing') or '')}`{author} — 코드 측정 대상이 아님"
     return "❓ 측정 없음 — 공개 위치를 아직 못 정함"
 
 

@@ -40,6 +40,8 @@ def _days_since(stamp, now):
 
 def _identity_facts(entity, official):
     facts = [_fact("identity.located", "identity", "공식 위치 하나를 찾았어요") if located(entity)
+             else _fact("identity.official_bundle", "missing", "Claude Code 공식 마켓플레이스에 등재된 플러그인이에요")
+             if status_of(entity) == "official_bundle"
              else _fact("identity.not_located", "missing", "공식 위치를 하나로 정하지 못했어요")]
     source = (official or {}).get("source")
     if (official or {}).get("status") in MEASURED and source in SOURCE_TEXT:
@@ -143,6 +145,8 @@ def _unmeasured_fact(entity):
         return _fact("measure.remote", "missing", "원격 MCP 주소라 코드는 측정하지 않았어요")
     if status_of(entity) == "no_repo_expected":
         return _fact("measure.product", "missing", "상용 제품이라 공개 코드는 측정하지 않았어요")
+    if status_of(entity) == "official_bundle":
+        return _fact("measure.official_bundle", "missing", "공식 마켓플레이스 등재 플러그인이라 코드는 따로 측정하지 않았어요")
     return _fact("measure.none", "missing", "측정한 코드 정보가 없어요")
 
 

@@ -18,7 +18,8 @@ RESOLVED_MIN, CLEAR_MARGIN, AMBIGUOUS_MIN = 3, 2, 2
 ORIGINAL_STAR_FACTOR = 10  # same-name copies: the original is older AND has 10x the stars of every copy
 DOMINANT_FACTOR, DOMINANT_MIN_STARS = 50, 1000  # stars-only tie break: the real repo dwarfs namesakes
 CONFIRM_MIN_STARS = 100  # a name-only match below this may propose, never confirm (live: su-ron/find-skills ★16)
-SUCCESSOR_CORROBORATION, MAX_README_READS = 2, 2
+SUCCESSOR_CORROBORATION, MAX_SUCCESSOR_LOOKUPS = 2, 2
+MARKETPLACE_TTL_S = 6 * 3600
 MARKETPLACE_REPO = "anthropics/claude-plugins-official"
 MARKETPLACE_PATH = f"repos/{MARKETPLACE_REPO}/contents/.claude-plugin/marketplace.json"
 NPM_NAME = re.compile(r"^(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*$")
@@ -85,12 +86,13 @@ def _github_candidates(term, sources):
         candidates.append({"identifier": repo["full_name"], "source": "github", "score": score,
                            "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
                            "description": str(repo.get("description") or "")[:DESCRIPTION_CHARS],
-                           "evidence": [f"github name match {score}"], "archived": bool(repo.get("archived"))})
+                           "evidence": [f"github name match {score}"], "archived": bool(repo.get("archived")),
+                           "fork": bool(repo.get("fork"))})
     return _follow_successors(candidates, term, sources)
 
 
-HANDOVER = re.compile(r"archiv|no longer maintained|moved|continued|continuing|migrat|deprecated|successor|이전",
-                      re.IGNORECASE)
+HANDOVER = re.compile(r"moved|continue|migrat|successor|new home|now lives|development (?:is|has) (?:now )?at|이전|옮겼|이어",
+                      re.IGNORECASE)  # a transfer, not just 'archived' next to an alternative
 README_HEAD_CHARS = 3000
 
 
@@ -98,41 +100,57 @@ def _readme_head(repo, sources):
     import base64
     readme = sources.gh_get(f"repos/{repo}/readme")
     try:
-        return base64.b64decode((readme or {}).get("content") or "").decode("utf-8", "replace")[:README_HEAD_CHARS]
-    except (ValueError, TypeError, AttributeError):
+        return base64.b64decode(readme["content"]).decode("utf-8", "replace")[:README_HEAD_CHARS]
+    except (KeyError, TypeError, ValueError):
         return ""
 
 
-def _successor_link(original, term, sources):
-    """The repo an archived original's README hands over to; only one named like the tool."""
-    head = _readme_head(original, sources)
-    if not HANDOVER.search(head):
+def _handover_links(original, term, sources):
+    """Links named like the tool on a README line that itself says the project ended or moved."""
+    links = []
+    for line in _readme_head(original, sources).splitlines():
+        if HANDOVER.search(line):
+            links += [link for link in _written_links(line)
+                      if link.lower() != original.lower() and _name_score(link.split("/")[1], term) > 0]
+    return list(dict.fromkeys(links))
+
+
+def _established_archived(candidates, term):
+    """Only the archived original may name a successor: the most-starred same-named repo, well established.
+    An archived copy cannot hand the name to someone else's repo."""
+    named = [c for c in candidates if c.get("source") == "github"
+             and _name_score(c["identifier"].split("/")[1], term) == NAME_EQUAL]
+    if not named:
         return None
-    for link in _written_links(head):
-        if link.lower() != original.lower() and _name_score(link.split("/")[1], term) > 0:
-            return link
-    return None
+    top = max(named, key=lambda c: c["stars"])
+    dominant = all(c is top or c["stars"] < top["stars"] for c in named)
+    established = top["stars"] >= DOMINANT_MIN_STARS and not top.get("fork")
+    return top if top.get("archived") and established and dominant else None
+
+
+def _credit_successor(candidates, repo, original, term):
+    found = next((c for c in candidates if c["identifier"].lower() == repo["full_name"].lower()), None)
+    if found is None:
+        found = {"identifier": repo["full_name"], "source": "github",
+                 "score": _name_score(repo["full_name"].split("/")[1], term),
+                 "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
+                 "description": str(repo.get("description") or "")[:DESCRIPTION_CHARS],
+                 "evidence": [], "archived": False}
+        candidates.append(found)
+    found["score"] += SUCCESSOR_CORROBORATION
+    found["evidence"].append(f"successor of archived {original['identifier']} (★{original['stars']:,}, README handover)")
 
 
 def _follow_successors(candidates, term, sources):
-    """An archived repo whose README says the project moved lends its name to the new home (live: OpenScreen)."""
-    originals = [c for c in candidates if c["archived"] and _name_score(c["identifier"].split("/")[1], term) == NAME_EQUAL]
-    for original in originals[:MAX_README_READS]:
-        link = _successor_link(original["identifier"], term, sources)
-        repo = sources.gh_get(f"repos/{link}") if link else None
-        if not repo or not repo.get("full_name") or repo.get("archived"):
-            continue
-        note = f"successor of archived {original['identifier']} (★{original['stars']:,}, README handover)"
-        found = next((c for c in candidates if c["identifier"].lower() == repo["full_name"].lower()), None)
-        if found is None:
-            found = {"identifier": repo["full_name"], "source": "github",
-                     "score": _name_score(repo["full_name"].split("/")[1], term),
-                     "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
-                     "description": str(repo.get("description") or "")[:DESCRIPTION_CHARS],
-                     "evidence": [], "archived": False}
-            candidates.append(found)
-        found["score"] += SUCCESSOR_CORROBORATION
-        found["evidence"].append(note)
+    """An archived original whose README says the project moved lends its name to the new home (live: OpenScreen)."""
+    original = _established_archived(candidates, term)
+    if original is None:
+        return candidates
+    for link in _handover_links(original["identifier"], term, sources)[:MAX_SUCCESSOR_LOOKUPS]:
+        repo = sources.gh_get(f"repos/{link}")
+        if isinstance(repo, dict) and repo.get("full_name") and not repo.get("archived"):
+            _credit_successor(candidates, repo, original, term)
+            break
     return candidates
 
 
@@ -196,68 +214,94 @@ def _mcp_candidates(term, sources):
     return candidates
 
 
-def _marketplace(sources):
-    """The official Claude Code marketplace, read once per run (cached on the sources object)."""
+def _read_marketplace(sources):
+    """The plugin list, or None when the read failed or came back malformed."""
     import base64
     import json
-    if not hasattr(sources, "_hc_marketplace"):
-        reply = sources.gh_get(MARKETPLACE_PATH) or {}
-        try:
-            plugins = json.loads(base64.b64decode(reply.get("content") or "")).get("plugins", [])
-        except (ValueError, TypeError, AttributeError):
-            plugins = []
-        sources._hc_marketplace = [p for p in plugins if isinstance(p, dict) and p.get("name")]
-    return sources._hc_marketplace
+    try:
+        plugins = json.loads(base64.b64decode(sources.gh_get(MARKETPLACE_PATH)["content"]))["plugins"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(plugins, list):
+        return None
+    return [p for p in plugins if isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"]]
+
+
+def _marketplace(sources):
+    """The official Claude Code marketplace, cached on the sources object for a few hours; failures are not cached."""
+    import time
+    cached = getattr(sources, "_hc_marketplace", None)
+    if cached and time.monotonic() - cached[0] < MARKETPLACE_TTL_S:
+        return cached[1]
+    plugins = _read_marketplace(sources)
+    if not plugins:   # failed, malformed or emptied: ask again next time
+        return []
+    sources._hc_marketplace = (time.monotonic(), plugins)
+    return plugins
 
 
 PLUGIN_WORDS = re.compile(r"plugins?|플러그인", re.IGNORECASE)
 
 
 def _spoken_names(entity):
-    """The tool's whole name minus the word 'plugin': 'Claude Figma Connector' must not match 'figma'."""
-    names = [entity.get("name"), entity.get("name_latin"), *(entity.get("spellings") or [])]
+    """The tool's own names minus the word 'plugin'; guessed spellings never count, Hangul-only names drop out."""
+    names = [entity.get("name"), entity.get("name_latin")]
     return {normalize(PLUGIN_WORDS.sub("", n)) for n in names if isinstance(n, str)} - {""}
 
 
-def _marketplace_candidates(entity, sources):
-    """A Claude Code plugin listed in the official marketplace lives where the marketplace says (live: personal
-    repos named frontend-design ★17 and code-simplifier ★30 had been confirmed instead)."""
+def _marketplace_entry(entity, sources):
     if entity.get("kind") != "plugin":
-        return []
+        return None
     spoken = _spoken_names(entity)
-    entry = next((p for p in _marketplace(sources) if normalize(p["name"]) in spoken), None)
+    if len(spoken) != 1:   # 'Claude Figma Connector' with name_latin 'figma' is not the 'figma' plugin
+        return None
+    return next((p for p in _marketplace(sources) if {normalize(p["name"])} == spoken), None)
+
+
+def _entry_repo(source):
+    """The repo a marketplace entry installs from: a url or github source object."""
+    if not isinstance(source, dict):
+        return None
+    if source.get("source") == "github" and isinstance(source.get("repo"), str):
+        return github_repo_from_url(source["repo"])
+    return github_repo_from_url(source["url"]) if isinstance(source.get("url"), str) else None
+
+
+def _listed_repo_result(repo_name, sources):
+    """The repo the marketplace names; if it cannot be read, nothing else is guessed in its place."""
+    repo = sources.gh_get(f"repos/{repo_name}")
+    if not isinstance(repo, dict) or not repo.get("full_name"):
+        return {"status": "unresolved", "candidates": [], "official_listing": repo_name}
+    return {"status": "resolved", "term": repo_name, "candidates": [{
+        "identifier": repo["full_name"], "source": "github", "score": NAME_EQUAL + REGISTRY_CORROBORATION,
+        "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
+        "description": str(repo.get("description") or "")[:DESCRIPTION_CHARS],
+        "evidence": [f"official Claude Code marketplace lists {repo_name}"]}]}
+
+
+def _official_plugin(entity, sources):
+    """A plugin the official marketplace lists: the repo it installs from, or its listing inside the marketplace.
+    A listing is never pooled with another one, and no namesake is guessed for it by stars
+    (live: personal repos named frontend-design ★17; Codex review 2026-11-30)."""
+    entry = _marketplace_entry(entity, sources)
     if entry is None:
-        return []
+        return None
     source = entry.get("source")
-    url = source.get("url") if isinstance(source, dict) else None
-    identifier = github_repo_from_url(url) if url else MARKETPLACE_REPO
-    where = url or f"{MARKETPLACE_REPO}/{str(source or '').lstrip('./')}"
-    return [{"identifier": identifier, "source": "github", "score": NAME_EQUAL + REGISTRY_CORROBORATION,
-             "stars": 0, "evidence": [f"marketplace {where} (official Claude Code marketplace)"]}] if identifier else []
-
-
-def _merge(candidates):
-    """A marketplace entry and the same repo found by name keep one entry: the best score, both evidence trails."""
-    merged = {}
-    for candidate in candidates:
-        key = candidate["identifier"].lower()
-        if key not in merged:
-            merged[key] = candidate
-            continue
-        kept = merged[key]
-        best, other = (candidate, kept) if candidate["score"] > kept["score"] else (kept, candidate)
-        best["evidence"] = best["evidence"] + [e for e in other["evidence"] if e not in best["evidence"]]
-        best["stars"] = max(best.get("stars", 0), other.get("stars", 0))
-        best["created_at"] = best.get("created_at") or other.get("created_at") or ""
-        merged[key] = best
-    return list(merged.values())
+    repo_name = _entry_repo(source)
+    if repo_name:
+        return _listed_repo_result(repo_name, sources)
+    if not (isinstance(source, str) and source.startswith("./") and source.strip("./")):
+        return None
+    author = (entry.get("author") or {}).get("name") if isinstance(entry.get("author"), dict) else None
+    return {"status": "official_bundle", "candidates": [], "official_listing": f"{MARKETPLACE_REPO}/{source[2:]}",
+            **({"official_author": author} if isinstance(author, str) else {})}
 
 
 HANGUL = re.compile(r"[가-힣]")
 
 
 def _corroborated(candidate):
-    return any(e.startswith(("npm:", "registry namespace", "marketplace ", "successor of ")) for e in candidate["evidence"])
+    return any(e.startswith(("npm:", "registry namespace", "successor of ")) for e in candidate["evidence"])
 
 
 def _too_small_to_confirm(top):
@@ -339,30 +383,54 @@ def _names_link(entity, link):
     return any(_name_keys(name) & _name_keys(repo) for name in names)
 
 
-def _with_link(entity, link):
+def _with_link(entity, link, origin=None):
     kind = "repo" if entity.get("kind") in (*NO_REPO_KINDS, "unknown") else entity.get("kind")
-    return {**entity, "written_repo": link, "kind": kind}
+    return {**entity, "written_repo": link, "kind": kind, **({"written_from": origin} if origin else {})}
 
 
-def _skill_in_collection(entity, link, text):
-    """A skill folder inside a skills collection repo, shown as 'skills/<name>' (live: vercel-labs/skills)."""
+def _skill_path(name):
+    return rf"skills/{re.escape(name)}(?![\w-])"
+
+
+def _collection_link(entity, links, seen):
+    """A skill folder inside a skills collection repo (live: vercel-labs/skills + skills/find-skills): the URL that
+    holds the skill's path, else the only skills collection linked. Two collections and no path URL: neither."""
     name = (entity.get("name_latin") or entity.get("name") or "").strip().lower()
-    return (entity.get("kind") == "skill" and "skill" in link.split("/")[1].lower() and bool(name)
-            and re.search(rf"skills/{re.escape(name)}(?![\w-])", text.lower()) is not None)
+    if entity.get("kind") != "skill" or not name or not re.search(_skill_path(name), seen.lower()):
+        return None
+    pool = [link for link in links if "skill" in link.split("/")[1].lower()]
+    pathed = [link for link in pool if re.search(
+        rf"github\.com/{re.escape(link)}/(?:tree|blob)/\S*{_skill_path(name)}", seen, re.IGNORECASE)]
+    if len(pathed) == 1:
+        return pathed[0]
+    return pool[0] if len(pool) == 1 else None
+
+
+def _mark_screen_spelling(entity, text, screen):
+    """An owner/repo name that only the video's screen shows is weighed like a screen link."""
+    spelled = [(entity.get(f) or "").strip().lower() for f in ("name", "name_latin")]
+    spelled = [s for s in spelled if SHORTHAND.match(s)]
+    if spelled and not any(s in text.lower() for s in spelled) and any(s in screen.lower() for s in spelled):
+        return {**entity, "spelled_from": "screen"}
+    return entity
 
 
 def attach_written_repos(entities, text, screen=""):
     """A github.com link in the post beats any name search: it goes to the tool it names, or to the only tool
     the post is about when it is the only link. Links a tool already spells out are that tool's.
-    Links read off the video's screen only go to a tool they name; they are never the post's 'only link'."""
+    Links read off the video's screen only go to a tool they name, and are marked so resolve can weigh them."""
     links = _written_links(text)
     seen = f"{text}\n{screen}"
     every = list(dict.fromkeys(links + _written_links(screen)))
+    from_caption = {link.lower() for link in links}
     free = [link for link in every if link.lower() not in _spelled_repos(entities)]
     open_for_link = lambda e: e.get("kind") not in PACKAGE_KINDS and not _spelled_repos([e])
-    matches = lambda e, link: _names_link(e, link) or _skill_in_collection(e, link, seen)
-    named = [next((link for link in free if open_for_link(e) and matches(e, link)), None) for e in entities]
-    linked = [_with_link(e, link) if link else e for e, link in zip(entities, named)]
+    pick = lambda e: (next((link for link in free if _names_link(e, link)), None)
+                      or _collection_link(e, free, seen)) if open_for_link(e) else None
+    named = [pick(e) for e in entities]
+    origin = lambda link: None if link.lower() in from_caption else "screen"
+    linked = [_with_link(e, link, origin(link)) if link else _mark_screen_spelling(e, text, screen)
+              for e, link in zip(entities, named)]
     primaries = [e for e in linked if e.get("role") == "primary"]
     caption_free = [link for link in links if link.lower() not in _spelled_repos(entities)]
     if len(links) == 1 and caption_free and len(primaries) == 1 and not any(named) \
@@ -384,6 +452,16 @@ def promote_listed_repos(entities, text):
     return [{**e, "role": "primary"} if _listed_repo(e, text) else e for e in entities]
 
 
+def _trusted_written(entity, text, repo):
+    """A path the post wrote is taken as is; one only read off the video's screen must be an established,
+    active repo, since a same-named repo shown on screen proves nothing (Codex review 2026-11-30)."""
+    from_screen = (entity.get("written_from") == "screen" if text == entity.get("written_repo")
+                   else entity.get("spelled_from") == "screen")
+    if not from_screen:
+        return True
+    return repo.get("stargazers_count", 0) >= CONFIRM_MIN_STARS and not repo.get("archived") and not repo.get("fork")
+
+
 def _written_repo(entity, sources):
     """A post that spells out owner/repo names the repo itself; searching by name could pick a copy instead."""
     for text in (entity.get("written_repo"), entity.get("name"), entity.get("name_latin")):
@@ -391,20 +469,17 @@ def _written_repo(entity, sources):
         if not match or "://" in (text or ""):
             continue
         repo = sources.gh_get(f"repos/{match.group(1)}/{match.group(2)}")
-        if repo and repo.get("full_name"):
+        if isinstance(repo, dict) and repo.get("full_name") and _trusted_written(entity, text, repo):
+            note = "화면에 보인 레포 경로" if entity.get("written_from") == "screen" and text == entity.get("written_repo") \
+                else "게시물에 적힌 레포 경로 그대로"
             return {"status": "resolved", "term": text, "candidates": [{
                 "identifier": repo["full_name"], "source": "github", "score": NAME_EQUAL + REGISTRY_CORROBORATION,
                 "stars": repo.get("stargazers_count", 0), "created_at": repo.get("created_at") or "",
-                "evidence": ["게시물에 적힌 레포 경로 그대로"]}]}
+                "evidence": [note]}]}
     return None
 
 
-def resolve(entity, sources):
-    if entity.get("kind") in NO_REPO_KINDS:
-        return {"status": "no_repo_expected", "candidates": []}
-    written = _written_repo(entity, sources)
-    if written:
-        return written
+def _searched(entity, sources):
     best = {"status": "unresolved", "candidates": []}
     for index, term in enumerate(_search_terms(entity)):
         result = _resolve_term(term, entity, sources)
@@ -415,6 +490,15 @@ def resolve(entity, sources):
         if best["status"] == "resolved":
             break
     return best
+
+
+def resolve(entity, sources):
+    if entity.get("kind") in NO_REPO_KINDS:
+        return {"status": "no_repo_expected", "candidates": []}
+    official = _official_plugin(entity, sources)
+    if official:
+        return official
+    return _written_repo(entity, sources) or _searched(entity, sources)
 
 
 STATUS_RANK = {"unresolved": 0, "ambiguous": 1, "resolved": 2}
@@ -442,9 +526,7 @@ def _main_server(ranked, term):
 
 def _resolve_term(term, entity, sources):
     candidates = _mcp_candidates(term, sources) if entity.get("kind") == "mcp" else []
-    found = _npm_corroborate(term, _github_candidates(term, sources), sources)
-    candidates += _merge(_marketplace_candidates(entity, sources) + found) if entity.get("kind") == "plugin" \
-        else found
+    candidates += _npm_corroborate(term, _github_candidates(term, sources), sources)
     for candidate in candidates:
         candidate["evidence"].append(f"term '{term}'")
     ranked = sorted(candidates, key=lambda c: (c["score"], c["stars"]), reverse=True)
